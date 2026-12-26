@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comic Reader</title>
+<style>
+:root{color-scheme:light dark;--bg:#e9eefc;--ink:#141a33;--box:#fff;--pop:#ffd23f}
+@media(prefers-color-scheme:dark){:root{--bg:#141a33;--ink:#eef1ff;--box:#222a4d}}
+body{margin:0;padding:14px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1{margin:0 0 12px;font-size:1.6rem}
+input,select,button{font:inherit;box-sizing:border-box;width:100%;padding:11px;margin:4px 0;border:2px solid var(--ink);border-radius:6px;background:var(--box);color:var(--ink)}
+button{background:var(--pop);color:#141a33;font-weight:700}
+button:disabled{opacity:.5}
+.row{display:flex;gap:8px}
+img,audio{width:100%;margin-top:8px}
+p{white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>Comic Reader</h1>
+<input id="key" type="password" placeholder="Paste your Gemini API key">
+<input id="file" type="file">
+<select id="dir">
+  <option value="left to right">Western comic (left to right)</option>
+  <option value="right to left">Manga (right to left)</option>
+</select>
+<div class="row">
+  <button id="prev">Previous</button>
+  <button id="next">Next</button>
+</div>
+<button id="read">Read this page aloud</button>
+<p id="status">Choose a CBZ, PDF or image file.</p>
+<audio id="audio" controls></audio>
+<img id="page" alt="">
+<p id="text"></p>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let pages = [], current = 0;
+
+try { $('key').value = localStorage.getItem('geminiKey') || ''; } catch (e) {}
+$('key').onchange = () => { try { localStorage.setItem('geminiKey', $('key').value.trim()); } catch (e) {} };
+
+const say = t => $('status').textContent = t;
+const toDataURL = blob => new Promise((ok, no) => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result);
+  r.onerror = no;
+  r.readAsDataURL(blob);
+});
+
+$('file').onchange = async () => {
+  const f = $('file').files[0];
+  if (!f) return;
+  say('Opening...');
+  pages = []; current = 0;
+  try {
+    const name = f.name.toLowerCase();
+    if (name.endsWith('.pdf')) {
+      const pdf = await pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise;
+      for (let n = 1; n <= pdf.numPages; n++) {
+        pages.push(async () => {
+          const p = await pdf.getPage(n);
+          const scale = 1600 / p.getViewport({ scale: 1 }).height;
+          const view = p.getViewport({ scale });
+          const c = document.createElement('canvas');
+          c.width = view.width; c.height = view.height;
+          await p.render({ canvasContext: c.getContext('2d'), viewport: view }).promise;
+          return c.toDataURL('image/jpeg', 0.9);
+        });
+      }
+    } else if (name.endsWith('.cbz') || name.endsWith('.zip')) {
+      const zip = await JSZip.loadAsync(f);
+      Object.keys(zip.files)
+        .filter(n => /\.(jpe?g|png|webp)$/i.test(n))
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+        .forEach(n => pages.push(async () => {
+          const ext = n.split('.').pop().toLowerCase();
+          const type = 'image/' + (ext === 'jpg' ? 'jpeg' : ext);
+          return toDataURL(new Blob([await zip.file(n).async('arraybuffer')], { type }));
+        }));
+    } else if (f.type.startsWith('image/')) {
+      pages.push(() => toDataURL(f));
+    }
+    if (!pages.length) throw new Error('No pages found. Use CBZ, PDF, JPG, PNG or WEBP.');
+    await show();
+  } catch (e) { say('Could not open the file: ' + e.message); }
+};
+
+async function show() {
+  $('audio').pause();
+  $('audio').removeAttribute('src');
+  $('text').textContent = '';
+  $('page').src = await pages[current]();
+  say('Page ' + (current + 1) + ' of ' + pages.length);
+}
+$('prev').onclick = () => { if (current > 0) { current--; show(); } };
+$('next').onclick = () => { if (current < pages.length - 1) { current++; show(); } };
+
+async function gemini(model, body) {
+  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': $('key').value.trim() },
+    body: JSON.stringify(body)
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error?.message || 'Request failed (' + res.status + ')');
+  const parts = data.candidates?.[0]?.content?.parts;
+  if (!parts) throw new Error('Gemini returned nothing for this page.');
+  return parts;
+}
+
+function audioURL(inline) {
+  let bytes = Uint8Array.from(atob(inline.data), c => c.charCodeAt(0));
+  let type = inline.mimeType || '';
+  const isWav = String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF';
+  if (!isWav && /pcm|L16/i.test(type)) {
+    const rate = Number(/rate=(\d+)/.exec(type)?.[1] || 24000);
+    const h = new DataView(new ArrayBuffer(44));
+    const txt = (o, s) => [...s].forEach((c, i) => h.setUint8(o + i, c.charCodeAt(0)));
+    txt(0, 'RIFF'); h.setUint32(4, 36 + bytes.length, true); txt(8, 'WAVEfmt ');
+    h.setUint32(16, 16, true); h.setUint16(20, 1, true); h.setUint16(22, 1, true);
+    h.setUint32(24, rate, true); h.setUint32(28, rate * 2, true);
+    h.setUint16(32, 2, true); h.setUint16(34, 16, true); txt(36, 'data');
+    h.setUint32(40, bytes.length, true);
+    return URL.createObjectURL(new Blob([h, bytes], { type: 'audio/wav' }));
+  }
+  return URL.createObjectURL(new Blob([bytes], { type: isWav ? 'audio/wav' : type }));
+}
+
+$('read').onclick = async () => {
+  if (!$('key').value.trim()) return say('Paste your API key first.');
+  if (!pages.length) return say('Choose a comic first.');
+  $('read').disabled = $('prev').disabled = $('next').disabled = $('file').disabled = true;
+  try {
+    say('Reading the page...');
+    const [head, data] = $('page').src.split(',');
+    const found = await gemini('gemini-3.8-flash', {
+      contents: [{ parts: [
+        { inlineData: { mimeType: head.slice(5).split(';')[0], data } },
+        { text: 'This is a comic page. Panels and speech bubbles read ' + $('dir').value +
+          '. Write out only the captions and dialogue, in reading order, one per line, in the original language. Skip sound effects and page numbers. If there is no text, write NONE.' }
+      ] }]
+    });
+    const text = found.filter(p => p.text && !p.thought).map(p => p.text).join('').trim();
+    if (!text || text === 'NONE') return say('No dialogue on this page.');
+    $('text').textContent = text;
+    say('Making the voice...');
+    const spoken = await gemini('gemini-3.8-flash-tts', {
+      contents: [{ parts: [{ text }] }],
+      generationConfig: {
+        responseModalities: ['AUDIO'],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } }
+      }
+    });
+    const part = spoken.find(p => p.inlineData);
+    if (!part) throw new Error('No audio came back.');
+    $('audio').src = audioURL(part.inlineData);
+    say('Page ' + (current + 1) + ' of ' + pages.length);
+    $('audio').play().catch(() => say('Tap play to listen.'));
+  } catch (e) {
+    say('Error: ' + e.message);
+  } finally {
+    $('read').disabled = $('prev').disabled = $('next').disabled = $('file').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
